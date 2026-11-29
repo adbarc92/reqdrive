@@ -739,12 +739,18 @@ mod tests {
         let f = Fixture::new();
         let g = f.git();
         let sha = g.head().unwrap();
-        let _ = g.push(
-            "nowhere",
-            &sha,
-            "refs/heads/x",
-            Instant::now() + Duration::from_secs(30),
-            Duration::from_secs(5),
+        let err = g
+            .push(
+                "nowhere",
+                &sha,
+                "refs/heads/x",
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(5),
+            )
+            .expect_err("pushing to an unknown remote must fail");
+        assert!(
+            !err.stderr.trim().is_empty(),
+            "push stderr must be captured from the temp push log in state_dir"
         );
         let left: Vec<_> = fs::read_dir(f.tmp.path())
             .unwrap()
