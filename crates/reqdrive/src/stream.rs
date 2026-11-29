@@ -56,7 +56,7 @@ pub fn budget_tokens(row: &UsageRow) -> u64 {
     row.prompt
         .unwrap_or(0)
         .saturating_sub(row.cached_prompt.unwrap_or(0))
-        + row.output.unwrap_or(0)
+        .saturating_add(row.output.unwrap_or(0))
 }
 
 impl StreamParser {
@@ -117,15 +117,15 @@ impl StreamParser {
 
     fn close(&mut self, call: OpenCall, output: Option<u64>) -> UsageRow {
         let prompt = match (call.input, call.cache_write, call.cache_read) {
-            (Some(i), Some(w), Some(r)) => Some(i + w + r),
+            (Some(i), Some(w), Some(r)) => Some(i.saturating_add(w).saturating_add(r)),
             _ => None,
         };
         if let Some(model) = &call.model {
             let s = self.sums.entry(model.clone()).or_default();
-            s[0] += call.input.unwrap_or(0);
-            s[1] += output.unwrap_or(0);
-            s[2] += call.cache_read.unwrap_or(0);
-            s[3] += call.cache_write.unwrap_or(0);
+            s[0] = s[0].saturating_add(call.input.unwrap_or(0));
+            s[1] = s[1].saturating_add(output.unwrap_or(0));
+            s[2] = s[2].saturating_add(call.cache_read.unwrap_or(0));
+            s[3] = s[3].saturating_add(call.cache_write.unwrap_or(0));
         }
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -167,7 +167,7 @@ impl StreamParser {
                     .map(|(t, s)| t.map(|t| t.saturating_sub(*s)))
                     .collect();
                 let prompt = match (d[0], d[3], d[2]) {
-                    (Some(i), Some(w), Some(r)) => Some(i + w + r),
+                    (Some(i), Some(w), Some(r)) => Some(i.saturating_add(w).saturating_add(r)),
                     _ => None,
                 };
                 residue.push(UsageRow {
@@ -376,6 +376,30 @@ mod tests {
         row.cached_prompt = Some(9);
         row.output = Some(2);
         assert_eq!(budget_tokens(&row), 2);
+        row.prompt = Some(u64::MAX);
+        row.cached_prompt = Some(0);
+        row.output = Some(10);
+        assert_eq!(budget_tokens(&row), u64::MAX);
+    }
+
+    #[test]
+    fn untrusted_large_token_counts_saturate_without_overflow() {
+        let max = u64::MAX;
+        let line1 = format!(
+            r#"{{"type":"stream_event","event":{{"type":"message_start","message":{{"model":"m","usage":{{"input_tokens":{max},"cache_creation_input_tokens":5,"cache_read_input_tokens":3}}}}}}}}"#
+        );
+        let line2 = format!(
+            r#"{{"type":"stream_event","event":{{"type":"message_delta","usage":{{"output_tokens":{max}}}}}}}"#
+        );
+        let line3 = format!(
+            r#"{{"type":"result","subtype":"success","modelUsage":{{"other":{{"inputTokens":{max},"outputTokens":1,"cacheReadInputTokens":2,"cacheCreationInputTokens":3}}}}}}"#
+        );
+        let (rows, sum) = run(&format!("{line1}\n{line2}\n{line1}\n{line2}\n{line3}"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].prompt, Some(u64::MAX));
+        assert_eq!(budget_tokens(&rows[0]), u64::MAX);
+        assert_eq!(sum.residue.len(), 1);
+        assert_eq!(sum.residue[0].prompt, Some(u64::MAX));
     }
 
     #[test]
