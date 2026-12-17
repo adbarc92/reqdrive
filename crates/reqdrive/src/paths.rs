@@ -36,6 +36,38 @@ fn norm(s: &str) -> String {
         .join("/")
 }
 
+/// Exact path normalization for allow-list checks (`red_violations`): converts `\` to `/`
+/// and drops leading `./`, without folding case or stripping trailing dots/spaces.
+/// Over-matching is only safe on deny checks; on allow checks it would fail open on
+/// case-sensitive filesystems.
+fn norm_exact(s: &str) -> String {
+    let s = s.replace('\\', "/");
+    let mut s = s.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// True if `path == prefix` or `path` starts with `prefix + "/"` after separator-only
+/// normalization (`norm_exact`). Used on allow checks so case/dot variants do not fail open.
+fn under_exact(path: &str, prefix: &str) -> bool {
+    let path = norm_exact(path);
+    let prefix = norm_exact(prefix);
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn under_any_exact(path: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|p| under_exact(path, p))
+}
+
 /// True if `path == prefix` or `path` starts with `prefix + "/"`, after `norm` on both
 /// (so `\` counts as `/`, case and trailing dots/spaces are ignored). A trailing `/` on
 /// `prefix` is ignored. An empty prefix matches nothing.
@@ -84,13 +116,15 @@ impl PathRules {
     }
 
     /// Paths under neither `tests` nor `frozen`. Empty when `tests` is empty; the caller warns.
+    /// Uses exact-case/dot matching (`under_any_exact`) so allow checks fail closed on
+    /// case-sensitive filesystems.
     pub fn red_violations(&self, paths: &[String]) -> Vec<String> {
         if self.tests.is_empty() {
             return Vec::new();
         }
         paths
             .iter()
-            .filter(|p| !under_any(p, &self.tests) && !under_any(p, &self.frozen))
+            .filter(|p| !under_any_exact(p, &self.tests) && !under_any_exact(p, &self.frozen))
             .cloned()
             .collect()
     }
@@ -198,6 +232,22 @@ mod tests {
         let r = rules();
         let v = r.red_violations(&s(&["tests/a.rs", "fixtures/f", "src/x.rs"]));
         assert_eq!(v, s(&["src/x.rs"]));
+    }
+
+    #[test]
+    fn red_violations_fail_closed_on_case_and_trailing_dot_variants() {
+        let r = rules();
+        let v = r.red_violations(&s(&[
+            "tests/a.rs",
+            "TESTS/a.rs",
+            "tests./a.rs",
+            "tests /a.rs",
+            "FIXTURES/f",
+        ]));
+        assert_eq!(
+            v,
+            s(&["TESTS/a.rs", "tests./a.rs", "tests /a.rs", "FIXTURES/f"])
+        );
     }
 
     #[test]
