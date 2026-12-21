@@ -7,7 +7,7 @@ Source: [STATUS](STATUS.md), [ROADMAP](../ROADMAP.md).
 ## Current
 
 - Rust story harness built and on main (PR #7); fmt, clippy and tests pass in CI on Ubuntu and Windows, 155 tests on the PR #10 branch. See [STATUS](STATUS.md).
-- PR #10 (container isolation check) was open with CI green, waiting for the owner to merge, as of 2026-10-31.
+- PR #10 (container isolation check) is merged (`6b22caa`); PR #11 added this docs graph.
 
 ## Decisions
 
