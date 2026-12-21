@@ -215,8 +215,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same three commands on Linux and Windows. [`CLAUDE.md`](CLAUDE.md) describes the code
-layout, and [`ROADMAP.md`](ROADMAP.md) lists what is planned.
+CI runs the same three commands on Linux and Windows. Section 10 of the
+[design](docs/superpowers/specs/2026-10-30-story-harness-mode-design.md) describes the code layout,
+[`CLAUDE.md`](CLAUDE.md) holds the rules for agents, and [`ROADMAP.md`](ROADMAP.md) lists what is
+planned.
 
 ## License
 

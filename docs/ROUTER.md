@@ -7,7 +7,7 @@ v1 is built and on main and tested offline; live end-to-end run and owner ruling
 ## Where things live
 
 - [index](index.md) lists every doc with one sentence each; [state](state.md) holds status.
-- [Agent guide](../CLAUDE.md): architecture, principles, conventions, commands.
+- [Agent guide](../CLAUDE.md): public-repo rule, the three cargo checks, Windows and test gotchas. Code layout: [design](superpowers/specs/2026-10-30-story-harness-mode-design.md) section 10.
 - [Design](superpowers/specs/2026-10-30-story-harness-mode-design.md): the authority on behaviour.
 - [Plan](superpowers/plans/2026-10-30-story-harness-rust.md): the current implementation plan.
 - [STATUS](STATUS.md): state summary and session log.
@@ -23,4 +23,5 @@ v1 is built and on main and tested offline; live end-to-end run and owner ruling
 
 ## Never
 
-- Follow the rules in [CLAUDE.md](../CLAUDE.md): public repo (no private names or local paths), the three cargo checks before a commit, no new roadmap file.
+- Follow the rules in [CLAUDE.md](../CLAUDE.md): public repo (no private names or local paths), the three cargo checks before a commit.
+- Start a new roadmap file (add future work to [ROADMAP](../ROADMAP.md)), or follow the older plans or frozen `archive/bash-v0.3/` as the current path.
