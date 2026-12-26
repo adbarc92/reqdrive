@@ -387,6 +387,29 @@ mod tests {
     }
 
     #[test]
+    fn log_line_of_multibyte_text_is_cut_by_chars() {
+        let (em, buf) = emitter();
+        em.emit(log(&"🦀".repeat(2001))).unwrap();
+        em.emit(log(&"é".repeat(2000))).unwrap();
+        let ls = buf.lines();
+        assert_eq!(ls[0]["line"], "🦀".repeat(2000));
+        assert_eq!(ls[1]["line"], "é".repeat(2000));
+    }
+
+    #[test]
+    fn control_characters_cannot_split_or_forge_a_line() {
+        let (em, buf) = emitter();
+        let text = "a\n{\"type\":\"result\",\"seq\":99}\r\n\0\u{1b}[0m\"\\";
+        em.emit(log(text)).unwrap();
+        assert_eq!(buf.text().matches('\n').count(), 1);
+        let ls = buf.lines();
+        assert_eq!(ls.len(), 1);
+        assert_eq!(ls[0]["line"], text);
+        assert_eq!(ls[0]["type"], "log");
+        assert_eq!(ls[0]["seq"], 1);
+    }
+
+    #[test]
     fn finish_writes_once_and_closes() {
         let dir = tempfile::tempdir().unwrap();
         let (em, buf) = emitter();

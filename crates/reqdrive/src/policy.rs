@@ -53,7 +53,7 @@ fn try_entry(e: &AllowEntry) -> Result<Choice, String> {
             (provider.to_string(), vec![(on, "1".to_string())], remove)
         }
         "gateway" => {
-            let Some(url) = e.base_url.as_deref().filter(|u| !u.is_empty()) else {
+            let Some(url) = e.base_url.as_deref().filter(|u| !u.trim().is_empty()) else {
                 return Err("gateway needs a base_url".into());
             };
             (
@@ -172,5 +172,41 @@ mod tests {
     fn choose_gateway_without_base_url_is_refused() {
         let err = choose(&inf(vec![entry("gateway", &["sonnet"], None)])).unwrap_err();
         assert!(err.contains("base_url"), "{err}");
+    }
+
+    #[test]
+    fn choose_gateway_with_a_blank_base_url_is_refused() {
+        for blank in ["", " ", "\t\n"] {
+            let err = choose(&inf(vec![entry("gateway", &["sonnet"], Some(blank))])).unwrap_err();
+            assert!(err.contains("base_url"), "{blank:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn gateway_label_never_carries_credentials_or_the_query() {
+        for (url, host) in [
+            ("https://user:p%40ss@gw.example.com/v1", "gw.example.com"),
+            ("https://user:pw@gw.example.com:8443", "gw.example.com:8443"),
+            ("https://gw.example.com?key=a@b", "gw.example.com"),
+            ("https://gw.example.com#a@b", "gw.example.com"),
+            ("user:pw@gw.example.com/v1", "gw.example.com"),
+        ] {
+            let c = choose(&inf(vec![entry("gateway", &["opus"], Some(url))])).unwrap();
+            assert_eq!(c.provider_label, format!("gateway:{host}"), "{url}");
+        }
+    }
+
+    #[test]
+    fn choose_reports_every_refused_entry_in_order() {
+        let err = choose(&inf(vec![
+            entry("ollama", &["claude-x"], None),
+            entry("anthropic", &[], None),
+        ]))
+        .unwrap_err();
+        let first = err.find("ollama").expect("names the first entry");
+        let second = err.find("no models listed").expect("explains the second");
+        assert!(first < second, "{err}");
+        let err = choose(&inf(Vec::new())).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
     }
 }

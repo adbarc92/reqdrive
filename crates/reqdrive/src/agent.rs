@@ -252,6 +252,95 @@ mod tests {
         }
     }
 
+    const START: &str = r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"m","usage":{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":20}}}}"#;
+    const DELTA: &str = r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7}}}"#;
+
+    /// Runs `read_stream` over `stdout`. Returns the transcript, the metered tokens and the
+    /// parser left in the slot.
+    fn read(
+        stdout: impl io::Read,
+        parser: Option<StreamParser>,
+    ) -> (String, u64, Mutex<Option<StreamParser>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.jsonl");
+        let slot = Mutex::new(parser);
+        let limits = Limits::new(&wo("none", "").limits, Instant::now());
+        let emitter = Emitter::new(Box::new(io::sink()));
+        read_stream(
+            stdout,
+            File::create(&path).unwrap(),
+            &slot,
+            &limits,
+            &emitter,
+        );
+        let transcript = String::from_utf8(fs::read(&path).unwrap()).expect("UTF-8 transcript");
+        (transcript, limits.tokens_used(), slot)
+    }
+
+    fn parser() -> Option<StreamParser> {
+        Some(StreamParser::new(1, "p".into()))
+    }
+
+    fn finish(slot: Mutex<Option<StreamParser>>) -> crate::stream::CallSummary {
+        slot.into_inner().unwrap().expect("the parser").finish()
+    }
+
+    #[test]
+    fn invalid_utf8_and_a_truncated_last_line_do_not_lose_usage() {
+        let mut bytes = format!("{START}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe{\"type\": garbage\n");
+        bytes.extend_from_slice(format!("{DELTA}\r\n").as_bytes());
+        bytes.extend_from_slice(b"{\"type\":\"result\",\"sub");
+        let (transcript, tokens, slot) = read(bytes.as_slice(), parser());
+        // 35 prompt - 20 cached + 7 output.
+        assert_eq!(tokens, 22);
+        let lines: Vec<&str> = transcript.lines().collect();
+        assert_eq!(lines.len(), 4, "{transcript}");
+        assert!(lines[1].starts_with("\u{FFFD}\u{FFFD}{"), "{}", lines[1]);
+        assert_eq!(lines[2], DELTA, "the CR is dropped");
+        let sum = finish(slot);
+        assert!(sum.final_result.is_none(), "a cut result line is no result");
+        assert!(sum.flushed.is_empty());
+        assert_eq!(sum.next_call_seq, 2);
+    }
+
+    #[test]
+    fn invalid_utf8_inside_the_result_text_keeps_the_result() {
+        let bytes: &[u8] =
+            b"{\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":2,\"result\":\"a\xffb\"}";
+        let (_, _, slot) = read(bytes, parser());
+        let fr = finish(slot).final_result.expect("a result");
+        assert_eq!(fr.text, "a\u{FFFD}b");
+        assert_eq!(fr.num_turns, Some(2));
+    }
+
+    #[test]
+    fn a_read_error_keeps_the_lines_before_it() {
+        struct Broken;
+        impl io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken"))
+            }
+        }
+        let start = format!("{START}\n");
+        let (transcript, tokens, slot) = read(io::Read::chain(start.as_bytes(), Broken), parser());
+        assert_eq!(transcript, start);
+        assert_eq!(tokens, 0, "the call never completed");
+        let sum = finish(slot);
+        assert_eq!(sum.flushed.len(), 1, "it is flushed at the end");
+        assert_eq!(sum.flushed[0].prompt, Some(35));
+        assert_eq!(sum.flushed[0].output, None);
+    }
+
+    #[test]
+    fn a_reader_whose_parser_was_taken_records_nothing() {
+        let bytes = format!("{START}\n{DELTA}\n");
+        let (transcript, tokens, slot) = read(bytes.as_bytes(), None);
+        assert_eq!(transcript, "");
+        assert_eq!(tokens, 0);
+        assert!(slot.into_inner().unwrap().is_none());
+    }
+
     #[test]
     fn args_container_bypass() {
         let cc = ClaudeCode::new(&wo("container", ""), choice(), "claude".into(), "npm test");

@@ -4,10 +4,13 @@
 //!   under `<dir>` must hold (the file exists, relative to the current directory, and contains
 //!   the needle). Exit 0 if all hold, 1 otherwise.
 //! - `fake-claude spew <bytes>`: prints that many bytes of text and exits 0.
-//! - `fake-claude hold <ms>`: sleeps that long and exits 0. A call's `orphan_sleep_ms` starts
+//! - `fake-claude hold <ms> [<marker>]`: sleeps that long and exits 0. With `<marker>` it stops
+//!   as soon as that file is gone, and then writes `<marker>` with the extension `released`, so
+//!   a test can end it and know it was alive until then. A call's `orphan_sleep_ms` starts
 //!   one in the background, holding the call's stdout open after the call exits. A call's
 //!   `null_orphan_sleep_ms` starts one with stdin, stdout and stderr all null, so it holds only
-//!   the handles it inherits implicitly.
+//!   the handles it inherits implicitly. A call's `orphan_marker` is the marker for either; the
+//!   call writes the Unix time in ms at which it started the orphan beside it (`started`).
 //! - Otherwise it acts as `claude`, driven by the JSON script `$FAKE_CLAUDE_SCRIPT`
 //!   (`{"calls":[…]}`), picking the call from the counter file `$FAKE_CLAUDE_COUNTER` and
 //!   logging its argv to `$FAKE_CLAUDE_LOG`. A call's optional `git_commit_all: "<msg>"` runs
@@ -17,7 +20,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,12 +29,27 @@ fn main() {
         Some("spew") => spew(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)),
         Some("hold") => {
             let ms = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(0);
-            std::thread::sleep(Duration::from_millis(ms));
+            hold(Duration::from_millis(ms), args.get(2).map(Path::new));
             0
         }
         _ => act_as_claude(&args),
     };
     std::process::exit(code);
+}
+
+fn hold(limit: Duration, marker: Option<&Path>) {
+    let Some(marker) = marker else {
+        std::thread::sleep(limit);
+        return;
+    };
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if !marker.exists() {
+            let _ = fs::write(marker.with_extension("released"), "");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn files_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -89,11 +107,11 @@ fn spew(bytes: usize) -> i32 {
     0
 }
 
-/// Starts `fake-claude hold <ms>` without waiting for it. With `keep_stdout` it inherits our
+/// Starts `fake-claude hold <ms> [<marker>]` without waiting for it. With `keep_stdout` it inherits our
 /// stdout, so the pipe stays open after we exit; without it all three stdio are null. On Unix
 /// it leads a process group of its own, as a process that called `setsid` would, so a sweep of
 /// our group does not reach it.
-fn orphan(ms: u64, keep_stdout: bool) {
+fn orphan(ms: u64, keep_stdout: bool, marker: Option<&Path>) {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = std::process::Command::new(exe);
     // Not the workspace: a live process's cwd cannot be deleted on Windows.
@@ -106,6 +124,9 @@ fn orphan(ms: u64, keep_stdout: bool) {
             std::process::Stdio::null()
         })
         .stderr(std::process::Stdio::null());
+    if let Some(marker) = marker {
+        cmd.arg(marker);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -114,6 +135,14 @@ fn orphan(ms: u64, keep_stdout: bool) {
     // Never waited for: we exit at once and the orphan is reparented.
     #[allow(clippy::zombie_processes)]
     cmd.spawn().expect("spawn the orphan");
+    if let Some(marker) = marker {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_millis();
+        fs::write(marker.with_extension("started"), now.to_string())
+            .expect("write the orphan's start time");
+    }
 }
 
 fn act_as_claude(args: &[String]) -> i32 {
@@ -227,11 +256,12 @@ fn act_as_claude(args: &[String]) -> i32 {
         let _ = out.flush();
     }
     drop(out);
+    let marker = call["orphan_marker"].as_str().map(Path::new);
     if let Some(ms) = call["orphan_sleep_ms"].as_u64() {
-        orphan(ms, true);
+        orphan(ms, true, marker);
     }
     if let Some(ms) = call["null_orphan_sleep_ms"].as_u64() {
-        orphan(ms, false);
+        orphan(ms, false, marker);
     }
 
     call["exit"].as_i64().unwrap_or(0) as i32

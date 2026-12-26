@@ -181,8 +181,15 @@ pub fn validate_shape(wo: &WorkOrder) -> Result<(), String> {
             wo.tests_ref, wo.attempt_branch
         ));
     }
-    if wo.repo.remote.is_empty() {
+    if wo.repo.remote.trim().is_empty() {
         return Err("repo.remote must not be empty".into());
+    }
+    // `Git::push` refuses it, but only after the agent has been paid for.
+    if wo.repo.remote.starts_with('-') {
+        return Err(format!(
+            "repo.remote {:?} must not start with '-'",
+            wo.repo.remote
+        ));
     }
     if let Some(n) = wo.green_max_calls {
         if !(1..=20).contains(&n) {
@@ -670,5 +677,108 @@ mod tests {
         assert!(e.detail.chars().all(|c| c == 'é'));
         assert_eq!(wo.failure_evidence[1].summary, "short");
         assert_eq!(wo.failure_evidence[1].detail, "");
+    }
+
+    #[test]
+    fn truncation_handles_every_char_width_at_the_cut() {
+        for c in ["x", "é", "✓", "🦀"] {
+            for max in 0..=9 {
+                let whole = c.repeat(4);
+                let mut s = whole.clone();
+                truncate_on_boundary(&mut s, max);
+                assert_eq!(
+                    s.len(),
+                    whole.len().min(max / c.len() * c.len()),
+                    "{c} {max}"
+                );
+                assert!(whole.starts_with(&s), "{c} {max}");
+            }
+        }
+    }
+
+    #[test]
+    fn cap_evidence_keeps_an_entry_of_exactly_the_cap() {
+        let mut v = base();
+        v["failure_evidence"] = serde_json::json!([
+            {"attempt_id": "a", "summary": "x".repeat(8192), "detail": "✓".repeat(2731)}
+        ]);
+        let mut wo = parsed(v);
+        cap_evidence(&mut wo);
+        assert_eq!(wo.failure_evidence[0].summary.len(), 8192);
+        // 2 731 three-byte chars are 8 193 bytes: one goes.
+        assert_eq!(wo.failure_evidence[0].detail, "✓".repeat(2730));
+    }
+
+    #[test]
+    fn shape_rejects_blank_and_option_like_remotes() {
+        for bad in [" ", "\t\n", "-x", "--receive-pack=x"] {
+            rejects(|v| v["repo"]["remote"] = bad.into(), "repo.remote");
+        }
+        for ok in ["up-stream", "https://example.com/a-b.git", "../r.git"] {
+            let mut v = base();
+            v["repo"]["remote"] = ok.into();
+            validate_shape(&parsed(v)).expect(ok);
+        }
+    }
+
+    #[test]
+    fn parse_rejects_a_duplicate_key() {
+        let text = base().to_string();
+        let key = r#""attempt_id":"att-1""#;
+        assert!(text.contains(key), "{text}");
+        let twice = text.replace(key, &format!(r#"{key},"attempt_id":"att-2""#));
+        let err = parse(&twice).unwrap_err();
+        assert!(err.contains("duplicate field `attempt_id`"), "{err}");
+    }
+
+    #[test]
+    fn parse_rejects_out_of_range_and_mistyped_numbers() {
+        for (field, bad) in [
+            ("turns", "4294967296"),
+            ("turns", "-1"),
+            ("turns", "1.5"),
+            ("wall_clock_secs", "18446744073709551616"),
+            ("tokens", "18446744073709551616"),
+            ("tokens", "\"10\""),
+            ("tokens", "null"),
+        ] {
+            let mut v = base();
+            v["limits"][field] = "@".into();
+            let text = v.to_string().replace("\"@\"", bad);
+            assert!(parse(&text).is_err(), "{field} = {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_malformed_documents() {
+        let whole = base().to_string();
+        let mut wrong_type = base();
+        wrong_type["story"]["acceptance_criteria"] = "AC1".into();
+        for bad in [
+            String::new(),
+            "null".into(),
+            "[]".into(),
+            whole[..whole.len() - 1].to_string(),
+            format!("{whole} trailing"),
+            "[".repeat(100_000),
+            wrong_type.to_string(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:.60}");
+        }
+    }
+
+    #[test]
+    fn criterion_ids_differing_only_in_case_are_distinct() {
+        let mut v = base();
+        v["story"]["acceptance_criteria"][1]["id"] = "ac1".into();
+        validate_shape(&parsed(v)).expect("ids are case-sensitive");
+    }
+
+    #[test]
+    fn shape_rejects_non_ascii_ids_and_base_commit() {
+        rejects(|v| v["attempt_id"] = "é".into(), "attempt_id");
+        rejects(|v| v["story"]["id"] = "US\u{200B}1".into(), "story.id");
+        // 40 bytes, but not 40 hex characters.
+        rejects(|v| v["base_commit"] = "é".repeat(20).into(), "base_commit");
     }
 }

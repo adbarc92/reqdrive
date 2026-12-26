@@ -268,19 +268,27 @@ pub fn run_tests(
 }
 
 /// The last 2 048 bytes of `path`, read lossily as UTF-8. Leading UTF-8 continuation bytes
-/// are dropped, so a cut character cannot grow the tail past 2 048 bytes.
+/// are dropped. The result is at most 2 048 bytes too: an invalid byte grows to a three-byte
+/// U+FFFD, so the front is cut again, on a char boundary.
 fn tail(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    // Bounded, because a leftover process may still be writing to the log.
+    f.take(TAIL_BYTES).read_to_end(&mut buf)?;
     let start = buf
         .iter()
         .take(3)
         .take_while(|b| (**b & 0xC0) == 0x80)
         .count();
-    Ok(String::from_utf8_lossy(&buf[start..]).into_owned())
+    let mut text = String::from_utf8_lossy(&buf[start..]).into_owned();
+    let mut cut = text.len().saturating_sub(TAIL_BYTES as usize);
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+    Ok(text)
 }
 
 /// `REQDRIVE_GRACE_MS`, default 30 000 ms, at most [`MAX_ENV_MS`].
@@ -291,4 +299,47 @@ pub fn grace_from_env() -> Duration {
         .unwrap_or(DEFAULT_GRACE_MS)
         .min(MAX_ENV_MS);
     Duration::from_millis(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail_of(bytes: &[u8]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.log");
+        std::fs::write(&path, bytes).unwrap();
+        tail(&path).unwrap()
+    }
+
+    #[test]
+    fn tail_of_invalid_bytes_stays_bounded() {
+        let mut bytes = vec![0xFF; 4096];
+        bytes.extend_from_slice(b"FAILED\n");
+        let t = tail_of(&bytes);
+        assert!(t.len() <= 2048, "tail is {} bytes", t.len());
+        assert!(t.len() > 2000, "tail is {} bytes", t.len());
+        assert!(t.starts_with('\u{FFFD}'));
+        assert!(t.ends_with("FAILED\n"), "the end is what is kept");
+    }
+
+    #[test]
+    fn tail_cuts_multibyte_text_on_a_char_boundary() {
+        for c in ["é", "✓", "🦀"] {
+            for pad in 0..4 {
+                let text = format!("{}{}", c.repeat(3000), "x".repeat(pad));
+                let t = tail_of(text.as_bytes());
+                assert!(t.len() <= 2048, "{c} {pad}: {} bytes", t.len());
+                assert!(!t.contains('\u{FFFD}'), "{c} {pad}");
+                assert!(text.ends_with(&t), "{c} {pad}");
+            }
+        }
+    }
+
+    #[test]
+    fn tail_of_short_and_empty_logs_is_whole() {
+        assert_eq!(tail_of(b""), "");
+        assert_eq!(tail_of("é\n".as_bytes()), "é\n");
+        assert_eq!(tail_of(&[b'x'; 2048]).len(), 2048);
+    }
 }

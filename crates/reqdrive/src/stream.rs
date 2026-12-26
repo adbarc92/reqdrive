@@ -214,7 +214,8 @@ fn parse_result(v: &Value) -> FinalResult {
             .unwrap_or("")
             .to_string(),
         is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-        num_turns: num(v, "num_turns").and_then(|n| u32::try_from(n).ok()),
+        // A count too big for `u32` is known to be large. `None` would be charged as one turn.
+        num_turns: num(v, "num_turns").map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         text: v
             .get("result")
             .and_then(Value::as_str)
@@ -412,5 +413,83 @@ mod tests {
         assert_eq!(fr.text, "done");
         assert_eq!(fr.model_usage.len(), 2);
         assert_eq!(fr.model_usage["claude-a"].cache_read, Some(50));
+    }
+
+    #[test]
+    fn num_turns_too_big_for_u32_saturates() {
+        for (json, want) in [
+            ("4294967295", Some(u32::MAX)),
+            ("4294967296", Some(u32::MAX)),
+            ("18446744073709551615", Some(u32::MAX)),
+            ("0", Some(0)),
+            ("-1", None),
+            ("1.5", None),
+            ("null", None),
+            ("\"3\"", None),
+        ] {
+            let (_, sum) = run(&format!(r#"{{"type":"result","num_turns":{json}}}"#));
+            assert_eq!(sum.final_result.unwrap().num_turns, want, "{json}");
+        }
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped() {
+        let deep = "[".repeat(100_000);
+        let deep_object = format!(r#"{{"type":{deep}"#);
+        for line in [
+            "",
+            "[1]",
+            "\"result\"",
+            "null",
+            "{",
+            "{}",
+            r#"{"type":1}"#,
+            r#"{"type":"stream_event"}"#,
+            r#"{"type":"stream_event","event":7}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            "\u{FFFD}é",
+            deep.as_str(),
+            deep_object.as_str(),
+        ] {
+            let (rows, sum) = run(line);
+            assert!(rows.is_empty(), "{rows:?}");
+            assert!(sum.final_result.is_none());
+            assert!(sum.flushed.is_empty() && sum.residue.is_empty());
+            assert_eq!(sum.next_call_seq, 1);
+        }
+    }
+
+    #[test]
+    fn delta_without_an_open_call_is_ignored() {
+        let line = r#"{"type":"stream_event","event":{"type":"message_delta"}}"#;
+        let (rows, sum) = run(line);
+        assert!(rows.is_empty());
+        assert_eq!(sum.next_call_seq, 1);
+    }
+
+    #[test]
+    fn message_start_without_a_message_gives_an_all_unknown_row() {
+        let line = r#"{"type":"stream_event","event":{"type":"message_start"}}"#;
+        let (_, sum) = run(line);
+        assert_eq!(sum.flushed.len(), 1);
+        let r = &sum.flushed[0];
+        assert_eq!(r.model_id, None);
+        assert_eq!((r.prompt, r.cached_prompt), (None, None));
+        assert_eq!((r.cache_write, r.output), (None, None));
+        assert_eq!(budget_tokens(r), 0);
+    }
+
+    #[test]
+    fn residue_rows_are_sorted_by_model_whatever_the_input_order() {
+        let entry = |m: &str| format!(r#""{m}":{{"inputTokens":1,"outputTokens":1}}"#);
+        let models = |order: [&str; 3]| -> Vec<Option<String>> {
+            let usage = order.map(entry).join(",");
+            let line = format!(r#"{{"type":"result","modelUsage":{{{usage}}}}}"#);
+            let (_, sum) = run(&line);
+            sum.residue.into_iter().map(|r| r.model_id).collect()
+        };
+        let want: Vec<Option<String>> = ["a", "b", "c"].map(|m| Some(m.to_string())).to_vec();
+        assert_eq!(models(["c", "a", "b"]), want);
+        assert_eq!(models(["b", "c", "a"]), want);
     }
 }
