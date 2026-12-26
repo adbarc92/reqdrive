@@ -205,6 +205,37 @@ fn comma_in_test_command_is_work_order_invalid() {
     assert_eq!(f.calls(), 0);
 }
 
+#[test]
+fn option_like_remote_is_refused_before_any_agent_call() {
+    let f = Fixture::new();
+    let mut order = f.order();
+    order["repo"]["remote"] = json!("--receive-pack=x");
+    let (events, code) = f.run(&order, &script(vec![red_ok(), green_ok()]));
+    assert_eq!(code, 0);
+    assert_eq!(category(&events), "work_order_invalid");
+    let r = result(&events);
+    assert_eq!(r["failure"]["retryable"], false);
+    let detail = r["failure"]["detail"].as_str().unwrap();
+    assert!(detail.contains("repo.remote"), "{detail}");
+    assert_eq!(f.calls(), 0);
+}
+
+#[test]
+fn denied_path_with_a_doubled_separator_is_enforced() {
+    let f = Fixture::new();
+    let mut order = f.order();
+    order["denied_paths"] = json!(["test//secret"]);
+    let bad = json!({"writes": {
+        "test/feature.test": "AC-1 AC-2\nexpect src/feature.txt done\n",
+        "test/secret/key.txt": "x"
+    }});
+    let (events, _) = f.run(&order, &script(vec![bad, green_ok()]));
+    assert_eq!(category(&events), "scope_violation");
+    let detail = result(&events)["failure"]["detail"].as_str().unwrap();
+    assert!(detail.contains("test/secret/key.txt"), "{detail}");
+    assert!(f.remote_ref(TESTS_REF).is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn red_test_run_killed_by_a_signal_is_harness_error() {

@@ -6,8 +6,61 @@ use common::*;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// How long a whole run may take before it counts as hung. A run is dozens of process spawns,
+/// so on a loaded machine its length says nothing about the harness; what a test means to bound
+/// more tightly it measures on its own.
+const RUN_LIMIT: Duration = Duration::from_secs(150);
+
+/// How long an orphan lives if no test releases it. Far past [`RUN_LIMIT`], so a harness that
+/// waits for the orphan cannot finish in time.
+const ORPHAN_MS: u64 = 600_000;
+
+/// Keeps an orphan started with `"orphan_marker": <marker>` alive until released or dropped.
+struct OrphanHold {
+    marker: PathBuf,
+}
+
+impl OrphanHold {
+    fn new(f: &Fixture) -> OrphanHold {
+        fs::create_dir_all(f.harness_dir()).unwrap();
+        let marker = f.harness_dir().join("orphan.hold");
+        fs::write(&marker, "").unwrap();
+        OrphanHold { marker }
+    }
+
+    /// When the agent started the orphan, as Unix time in ms. The agent exits right after.
+    fn started_ms(&self) -> i128 {
+        fs::read_to_string(self.marker.with_extension("started"))
+            .expect("the agent started an orphan")
+            .parse()
+            .unwrap()
+    }
+
+    /// Ends the orphan. Only a live orphan answers the release, so this also proves that it
+    /// outlived everything the test did before.
+    fn release(self) {
+        fs::remove_file(&self.marker).unwrap();
+        let answer = self.marker.with_extension("released");
+        let since = Instant::now();
+        while !answer.exists() {
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "the orphan was not alive when it was released"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for OrphanHold {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker);
+    }
+}
 
 fn defective_text() -> String {
     "The test is wrong.\n\n```json:iteration-summary\n\
@@ -299,25 +352,37 @@ fn heartbeat_emitted_while_agent_sleeps() {
 #[test]
 fn orphan_holding_agent_stdout_does_not_hang_the_run() {
     let f = Fixture::new();
-    // The red call exits but leaves a process holding its stdout open for 30 s.
+    let orphan = OrphanHold::new(&f);
+    // The red call exits but leaves a process holding its stdout open until the test ends it.
     let mut red = red_ok();
-    red["orphan_sleep_ms"] = json!(30_000);
+    red["orphan_sleep_ms"] = json!(ORPHAN_MS);
+    red["orphan_marker"] = json!(orphan.marker);
     let running = f.spawn(&f.order(), &script(vec![red, green_ok()]));
-    let (events, code, took) = running.wait(Duration::from_secs(20));
+    let (events, code, _) = running.wait(RUN_LIMIT);
     assert_eq!(code, 0);
-    // The reader is waited for max(grace, 1 s) after the agent exits.
-    assert!(took < Duration::from_secs(12), "took {took:?}");
     let r = result(&events);
     assert_eq!(r["outcome"], "pushed", "{r}");
-    assert!(
-        events.iter().any(|e| e["type"] == "error"
-            && e["category"] == "usage_incomplete"
-            && e["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("agent stdout still open after exit")),
-        "{events:?}"
-    );
+    let gave_up = events
+        .iter()
+        .find(|e| {
+            e["type"] == "error"
+                && e["category"] == "usage_incomplete"
+                && e["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("agent stdout still open after exit")
+        })
+        .unwrap_or_else(|| panic!("{events:?}"));
+    // The reader is waited for max(grace, 1 s) after the agent exits. Timed from the orphan's
+    // start, so the git and test runs around it do not count.
+    let gave_up_ms = humantime::parse_rfc3339(gave_up["ts"].as_str().unwrap())
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i128;
+    let waited = gave_up_ms - orphan.started_ms();
+    assert!(waited < 10_000, "waited {waited} ms for the agent's stdout");
+    orphan.release();
 }
 
 /// On Windows std spawns every child with handle inheritance on, so a descendant whose own
@@ -331,12 +396,13 @@ fn descendant_outliving_the_run_does_not_hold_harness_stdout() {
     use std::sync::mpsc;
 
     let f = Fixture::new();
-    // The red call exits but leaves a process, all stdio null, alive for 20 s.
+    let orphan = OrphanHold::new(&f);
+    // The red call exits but leaves a process, all stdio null, alive until the test ends it.
     let mut red = red_ok();
-    red["null_orphan_sleep_ms"] = json!(20_000);
+    red["null_orphan_sleep_ms"] = json!(ORPHAN_MS);
+    red["orphan_marker"] = json!(orphan.marker);
     let mut cmd = f.command(&f.order().to_string(), &script(vec![red, green_ok()]));
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let started = Instant::now();
     let mut child = cmd.spawn().expect("spawn reqdrive");
     let mut stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -344,12 +410,16 @@ fn descendant_outliving_the_run_does_not_hold_harness_stdout() {
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.read_to_end(&mut out);
-        let _ = tx.send((out, started.elapsed()));
+        let _ = tx.send(out);
     });
-    let got = rx.recv_timeout(Duration::from_secs(15));
+    let got = rx.recv_timeout(RUN_LIMIT);
+    if got.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait().expect("wait for reqdrive");
-    let (out, took) = got.expect("reqdrive's stdout reached EOF within 15 s");
-    assert!(took < Duration::from_secs(12), "EOF took {took:?}");
+    let out = got.expect("reqdrive's stdout reached EOF while the descendant was alive");
+    // The descendant answers, so it was alive at that EOF.
+    orphan.release();
     assert_eq!(status.code(), Some(0));
     let events: Vec<Value> = String::from_utf8_lossy(&out)
         .lines()
@@ -367,19 +437,19 @@ fn closed_stdout_halts_the_run_and_keeps_the_logs() {
     slow["sleep_ms"] = json!(5_000);
     let mut cmd = f.command(&f.order().to_string(), &script(vec![slow, green_ok()]));
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let started = Instant::now();
     let mut child = cmd.spawn().expect("spawn reqdrive");
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     drop(out);
+    let closed = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;
         }
-        if started.elapsed() > Duration::from_secs(20) {
+        if closed.elapsed() > RUN_LIMIT {
             let _ = child.kill();
-            panic!("reqdrive did not exit within 20 s of losing its stdout");
+            panic!("reqdrive did not exit within {RUN_LIMIT:?} of losing its stdout");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -466,6 +536,35 @@ fn turns_spent_by_the_last_call_do_not_stop_tests_or_delivery() {
     assert_eq!(code, 0);
     let r = result(&events);
     assert_eq!(r["outcome"], "pushed", "{r}");
+}
+
+#[test]
+fn num_turns_beyond_u32_exhausts_the_turn_limit() {
+    let f = Fixture::new();
+    let mut red = red_ok();
+    red["num_turns"] = json!(u64::from(u32::MAX) + 1);
+    let (events, code) = f.run(&f.order(), &script(vec![red, green_ok()]));
+    assert_eq!(code, 0);
+    let r = result(&events);
+    assert_eq!(r["outcome"], "halted", "{r}");
+    assert_eq!(r["failure"]["category"], "limit_reached");
+    assert_eq!(f.calls(), 1, "no green call once the turns are gone");
+}
+
+#[test]
+fn repository_left_by_the_test_command_does_not_reach_the_next_commit() {
+    let f = Fixture::new();
+    let mut order = f.order();
+    // Runs whenever the checks pass, so from the base run on.
+    order["test_command"] = json!(format!("\"{FAKE}\" check-tests test && git init -q junk"));
+    let (events, code) = f.run(&order, &script(vec![red_ok(), green_ok()]));
+    assert_eq!(code, 0);
+    let r = result(&events);
+    assert_eq!(r["outcome"], "pushed", "{r}");
+    let head = r["head_sha"].as_str().unwrap();
+    let files = git(&f.remote, &["ls-tree", "-r", "--name-only", head]);
+    assert!(!files.contains("junk"), "{files}");
+    assert!(!f.ws.join("junk").exists(), "the workspace was reset");
 }
 
 #[test]

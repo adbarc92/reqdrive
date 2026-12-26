@@ -240,9 +240,10 @@ impl Git {
         self.head()
     }
 
+    /// Resets to HEAD and removes everything untracked that is not ignored.
     pub fn reset_clean(&self) -> Res<()> {
         self.run(&["reset", "--hard", "HEAD"])?;
-        self.run(&["clean", "-fd"]).map(|_| ())
+        self.clean()
     }
 
     pub fn reset_to(&self, sha: &str) -> Res<()> {
@@ -250,7 +251,14 @@ impl Git {
             return Err(reject("reset --hard", sha));
         }
         self.run(&["reset", "--hard", sha])?;
-        self.run(&["clean", "-fd"]).map(|_| ())
+        self.clean()
+    }
+
+    /// The second `-f` is what makes git remove an untracked directory that is itself a
+    /// repository. With one it is skipped and the next `add -A` picks it up. Nothing that was
+    /// there before the run is at risk: validation refuses a workspace with untracked files.
+    fn clean(&self) -> Res<()> {
+        self.run(&["clean", "-ffd"]).map(|_| ())
     }
 
     pub fn diff_u0(&self, from: &str, to: &str) -> Res<String> {
@@ -547,6 +555,74 @@ mod tests {
         g.reset_to(&base).unwrap();
         assert_eq!(g.head().unwrap(), base);
         assert!(!f.ws.join("later.txt").exists());
+    }
+
+    #[test]
+    fn resets_remove_nested_repositories_but_keep_ignored_ones() {
+        let f = Fixture::new();
+        let g = f.git();
+        fs::write(f.ws.join(".gitignore"), "vendor/\n").unwrap();
+        g.stage_all().unwrap();
+        let base = g.commit("ignore").unwrap();
+        let nested_repo = |name: &str| {
+            let dir = f.ws.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            plain(&dir, &["init", "-q"]);
+            plain(
+                &dir,
+                &[
+                    "-c",
+                    "user.name=n",
+                    "-c",
+                    "user.email=n@localhost",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "nested",
+                ],
+            );
+            dir
+        };
+        let ignored = nested_repo("vendor");
+
+        let untracked = nested_repo("junk");
+        assert!(!g.is_clean().unwrap());
+        g.reset_clean().unwrap();
+        assert!(!untracked.exists());
+        assert!(g.is_clean().unwrap());
+
+        // Staged, it is a gitlink that the hard reset only unstages.
+        let staged = nested_repo("junk");
+        g.stage_all().unwrap();
+        assert_eq!(g.staged_paths().unwrap(), vec!["junk"]);
+        g.reset_to(&base).unwrap();
+        assert!(!staged.exists());
+        assert!(g.is_clean().unwrap());
+
+        assert!(ignored.join(".git").exists());
+    }
+
+    #[test]
+    fn diff_u0_added_line_after_a_removed_sql_comment_is_seen() {
+        let f = Fixture::new();
+        let g = f.git();
+        fs::write(f.ws.join("q.sql"), "-- old\n").unwrap();
+        g.stage_all().unwrap();
+        let a = g.commit("one").unwrap();
+        fs::write(f.ws.join("q.sql"), "++i; AC-1\n").unwrap();
+        g.stage_all().unwrap();
+        let b = g.commit("two").unwrap();
+        let diff = g.diff_u0(&a, &b).unwrap();
+        assert_eq!(crate::criteria::added_lines(&diff), "++i; AC-1", "{diff}");
+    }
+
+    #[test]
+    fn split_nul_keeps_spaces_newlines_and_multibyte_names() {
+        assert_eq!(split_nul("a b\0c\nd\0é✓\0"), vec!["a b", "c\nd", "é✓"]);
+        assert!(split_nul("").is_empty());
     }
 
     #[test]
