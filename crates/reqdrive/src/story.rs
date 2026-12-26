@@ -334,7 +334,7 @@ fn validate(
         .map_err(|e| invalid(format!("cannot write events.jsonl in state_dir: {e}")))?;
 
     // 4–7. The repository.
-    let git = Git::new(&ws, &hooks);
+    let mut git = Git::new(&ws, &hooks);
     if !git.is_work_tree() {
         return Err(invalid(format!(
             "workspace {} is not a git work tree",
@@ -367,6 +367,9 @@ fn validate(
         }
         Err(e) => return Err(invalid(format!("cannot read the workspace status: {e}"))),
     }
+    // The status does not show ignored repositories, and the run may change what is ignored.
+    git.record_nested_repos()
+        .map_err(|e| invalid(format!("cannot list the workspace's repositories: {e}")))?;
     if !git.ref_format_ok(&wo.attempt_branch) {
         return Err(invalid(format!(
             "attempt_branch {:?} is not a valid branch name",

@@ -568,6 +568,27 @@ fn repository_left_by_the_test_command_does_not_reach_the_next_commit() {
 }
 
 #[test]
+fn repository_there_before_the_run_survives_losing_its_ignore_rule() {
+    let f = Fixture::new();
+    let vendor = f.ws.join("vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    git(&vendor, &["init", "-q"]);
+    git(&vendor, &["commit", "-q", "--allow-empty", "-m", "local"]);
+    let head = git(&vendor, &["rev-parse", "HEAD"]);
+    let exclude = f.ws.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, "vendor/\n").unwrap();
+    // No reset restores this file, so every clean after this call sees `vendor` as untracked.
+    let mut red = red_ok();
+    red["writes"][".git/info/exclude"] = json!("");
+    f.run(&f.order(), &script(vec![red, red_ok(), green_ok()]));
+    assert!(f.calls() >= 1, "the run got past validation");
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), "");
+    assert!(vendor.join(".git").exists(), "vendor was removed");
+    assert_eq!(git(&vendor, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
 fn result_without_num_turns_spends_one_turn() {
     let f = Fixture::new();
     let mut order = f.order();

@@ -50,10 +50,70 @@ fn reject(op: &str, input: &str) -> GitError {
     }
 }
 
+/// Whether `dir` is a repository of its own: it holds a `.git`, or is a bare repository.
+fn is_repo(dir: &Path) -> bool {
+    let bare = dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir();
+    bare || std::fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// The outermost repositories below `ws`, relative to it, ignored ones included. A directory
+/// that may not be read counts as one, since what it holds is unknown. Links are not followed.
+fn nested_repos(ws: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        let dir = ws.join(&rel);
+        let root = rel.as_os_str().is_empty();
+        if !root && is_repo(&dir) {
+            found.push(rel);
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if !root && e.kind() == ErrorKind::PermissionDenied => {
+                found.push(rel);
+                continue;
+            }
+            // Gone since its parent was listed.
+            Err(e) if !root && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() && !(root && name == ".git") {
+                todo.push(rel.join(name));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// A gitignore pattern for exactly the directory `rel`, where `prefix` is the workspace's own
+/// path in its repository (empty, or ending in `/`). `None` when `rel` is not UTF-8.
+fn exclude_pattern(prefix: &str, rel: &Path) -> Option<String> {
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    let mut pattern = String::from("/");
+    for c in format!("{prefix}{}/", parts?.join("/")).chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    Some(pattern)
+}
+
 pub struct Git {
     ws: PathBuf,
     hooks_dir: PathBuf,
     env: Vec<(String, String)>,
+    /// Repositories that were in the workspace before the run, relative to it, and the
+    /// patterns that keep `clean` off them. Set by [`Git::record_nested_repos`].
+    kept: Vec<PathBuf>,
+    kept_patterns: Vec<String>,
 }
 
 impl Git {
@@ -62,7 +122,32 @@ impl Git {
             ws: ws.to_path_buf(),
             hooks_dir: hooks_dir.to_path_buf(),
             env: Vec::new(),
+            kept: Vec::new(),
+            kept_patterns: Vec::new(),
         }
+    }
+
+    /// Records the repositories now below the workspace, so no later reset removes them even
+    /// if they stop being ignored. Call it before anything else runs in the workspace.
+    pub fn record_nested_repos(&mut self) -> Res<()> {
+        let fail = |stderr: String| GitError {
+            args: "(scan for nested repositories)".to_string(),
+            code: None,
+            stderr,
+        };
+        let out = self.run(&["rev-parse", "--show-prefix"])?;
+        let prefix = out.strip_suffix('\n').unwrap_or(&out);
+        let kept = nested_repos(&self.ws).map_err(|e| fail(e.to_string()))?;
+        let mut patterns = Vec::with_capacity(kept.len());
+        for rel in &kept {
+            patterns.push(
+                exclude_pattern(prefix, rel)
+                    .ok_or_else(|| fail(format!("{} is not valid UTF-8", rel.display())))?,
+            );
+        }
+        self.kept = kept;
+        self.kept_patterns = patterns;
+        Ok(())
     }
 
     /// Adds env vars to every call (tests use this to isolate git config).
@@ -255,10 +340,45 @@ impl Git {
     }
 
     /// The second `-f` is what makes git remove an untracked directory that is itself a
-    /// repository. With one it is skipped and the next `add -A` picks it up. Nothing that was
-    /// there before the run is at risk: validation refuses a workspace with untracked files.
+    /// repository. With one it is skipped and the next `add -A` picks it up. A repository that
+    /// was there before the run is excluded by name: it was ignored when validation looked, but
+    /// the ignore rules may have changed since. `-e` outranks every ignore file.
     fn clean(&self) -> Res<()> {
-        self.run(&["clean", "-ffd"]).map(|_| ())
+        self.remove_enclosing_repos()?;
+        let mut args = vec!["clean", "-ffd"];
+        for pattern in &self.kept_patterns {
+            args.extend(["-e", pattern.as_str()]);
+        }
+        self.run(&args).map(|_| ())
+    }
+
+    /// Removes the `.git` of any repository created around a kept one. `git clean` removes an
+    /// untracked repository whole, without looking for excluded paths inside it. No kept
+    /// repository had one around it when it was recorded, so each `.git` found here is new.
+    fn remove_enclosing_repos(&self) -> Res<()> {
+        for parent in self.kept.iter().filter_map(|rel| rel.parent()) {
+            let mut dir = self.ws.clone();
+            for part in parent.components() {
+                dir.push(part);
+                // Never through a link, which could lead out of the workspace.
+                if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                    break;
+                }
+                let dot_git = dir.join(".git");
+                let removed = match std::fs::symlink_metadata(&dot_git) {
+                    Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dot_git),
+                    Ok(_) => std::fs::remove_file(&dot_git),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+                removed.map_err(|e| GitError {
+                    args: format!("(remove {})", dot_git.display()),
+                    code: None,
+                    stderr: e.to_string(),
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn diff_u0(&self, from: &str, to: &str) -> Res<String> {
@@ -448,6 +568,30 @@ mod tests {
         fn git(&self) -> Git {
             Git::new(&self.ws, &self.hooks)
         }
+
+        /// Makes `name` in the workspace a repository with one commit.
+        fn nested_repo(&self, name: &str) -> PathBuf {
+            let dir = self.ws.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            plain(&dir, &["init", "-q"]);
+            plain(
+                &dir,
+                &[
+                    "-c",
+                    "user.name=n",
+                    "-c",
+                    "user.email=n@localhost",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "nested",
+                ],
+            );
+            dir
+        }
     }
 
     #[test]
@@ -564,38 +708,16 @@ mod tests {
         fs::write(f.ws.join(".gitignore"), "vendor/\n").unwrap();
         g.stage_all().unwrap();
         let base = g.commit("ignore").unwrap();
-        let nested_repo = |name: &str| {
-            let dir = f.ws.join(name);
-            fs::create_dir_all(&dir).unwrap();
-            plain(&dir, &["init", "-q"]);
-            plain(
-                &dir,
-                &[
-                    "-c",
-                    "user.name=n",
-                    "-c",
-                    "user.email=n@localhost",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-q",
-                    "--allow-empty",
-                    "-m",
-                    "nested",
-                ],
-            );
-            dir
-        };
-        let ignored = nested_repo("vendor");
+        let ignored = f.nested_repo("vendor");
 
-        let untracked = nested_repo("junk");
+        let untracked = f.nested_repo("junk");
         assert!(!g.is_clean().unwrap());
         g.reset_clean().unwrap();
         assert!(!untracked.exists());
         assert!(g.is_clean().unwrap());
 
         // Staged, it is a gitlink that the hard reset only unstages.
-        let staged = nested_repo("junk");
+        let staged = f.nested_repo("junk");
         g.stage_all().unwrap();
         assert_eq!(g.staged_paths().unwrap(), vec!["junk"]);
         g.reset_to(&base).unwrap();
@@ -603,6 +725,54 @@ mod tests {
         assert!(g.is_clean().unwrap());
 
         assert!(ignored.join(".git").exists());
+    }
+
+    #[test]
+    fn reset_to_keeps_earlier_repositories_that_stop_being_ignored() {
+        let f = Fixture::new();
+        let mut g = f.git();
+        let without_rule = g.head().unwrap();
+        fs::write(f.ws.join(".gitignore"), "vendor/\npkgs/\n").unwrap();
+        g.stage_all().unwrap();
+        g.commit("ignore").unwrap();
+
+        let vendor = f.nested_repo("vendor");
+        fs::write(vendor.join("wip.txt"), "wip").unwrap();
+        // Below a plain directory, with a name that is a glob unless it is escaped.
+        let deep = f.nested_repo("pkgs/[lib]");
+        let head_of = |dir: &Path| plain(dir, &["rev-parse", "HEAD"]).stdout;
+        let (vendor_head, deep_head) = (head_of(&vendor), head_of(&deep));
+        assert!(g.is_clean().unwrap(), "validation would accept this");
+        g.record_nested_repos().unwrap();
+
+        // Made during the run, one of them around a repository that was there before.
+        let junk = f.nested_repo("junk");
+        let late = f.nested_repo("pkgs/late");
+        let around = f.nested_repo("pkgs");
+
+        g.reset_to(&without_rule).unwrap();
+        assert!(!f.ws.join(".gitignore").exists());
+        for (dir, head) in [(&vendor, vendor_head), (&deep, deep_head)] {
+            assert!(dir.join(".git").exists(), "{} was removed", dir.display());
+            assert_eq!(head_of(dir), head);
+        }
+        assert!(vendor.join("wip.txt").exists());
+        assert!(!junk.exists());
+        assert!(!late.exists());
+        assert!(!around.join(".git").exists());
+    }
+
+    #[test]
+    fn exclude_pattern_is_anchored_and_escaped() {
+        let rel = Path::new("a b").join("[x]*");
+        assert_eq!(
+            exclude_pattern("sub/", &rel).as_deref(),
+            Some("/sub/a b/\\[x]\\*/")
+        );
+        assert_eq!(
+            exclude_pattern("", Path::new("vendor")).as_deref(),
+            Some("/vendor/")
+        );
     }
 
     #[test]
